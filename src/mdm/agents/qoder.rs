@@ -384,4 +384,119 @@ mod tests {
         });
         assert_eq!(QoderInstaller::hook_status(&settings), (true, true));
     }
+
+    #[test]
+    fn test_install_hooks_at_preserves_user_hooks_and_replaces_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{
+  "enabledPlugins": {"x": true},
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type":"command","command":"/old/.git-ai/bin/gitai-bridge.sh"},
+          {"type":"command","command":"echo user-pre"}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type":"command","command":"echo user-post"}
+        ]
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        let params = HookInstallerParams {
+            binary_path: PathBuf::from("/usr/local/bin/git-ai"),
+        };
+        let diff = QoderInstaller::install_hooks_at(&settings_path, &params, false)
+            .unwrap()
+            .expect("should produce a diff");
+        assert!(diff.contains("checkpoint qoder"));
+
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        let pre = value
+            .pointer("/hooks/PreToolUse/0/hooks")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(pre.iter().any(|h| h
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(|c| c == "echo user-pre")
+            .unwrap_or(false)));
+        assert!(pre.iter().any(|h| h
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(|c| c.contains("checkpoint qoder"))
+            .unwrap_or(false)));
+        assert!(!pre.iter().any(|h| h
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(|c| c.contains("gitai-bridge"))
+            .unwrap_or(false)));
+
+        let post = value
+            .pointer("/hooks/PostToolUse/0/hooks")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(post.iter().any(|h| h
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(|c| c == "echo user-post")
+            .unwrap_or(false)));
+    }
+
+    #[test]
+    fn test_uninstall_hooks_at_removes_only_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type":"command","command":"/usr/local/bin/git-ai checkpoint qoder --hook-input stdin"},
+          {"type":"command","command":"echo user-pre"}
+        ]
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+
+        QoderInstaller::uninstall_hooks_at(&settings_path, false)
+            .unwrap()
+            .expect("should produce a diff");
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        let pre = value
+            .pointer("/hooks/PreToolUse/0/hooks")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(pre.iter().any(|h| h
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(|c| c == "echo user-pre")
+            .unwrap_or(false)));
+        assert!(!pre.iter().any(|h| h
+            .get("command")
+            .and_then(|c| c.as_str())
+            .map(|c| c.contains("git-ai"))
+            .unwrap_or(false)));
+    }
 }
