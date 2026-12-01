@@ -1,0 +1,21 @@
+src/mdm/agents/mod.rs
+  s_7c65a3006f4d3c::t_5cf5c86f76696a 13,31,51
+src/mdm/agents/qoder.rs
+  s_7c65a3006f4d3c::t_fdd990244b7af6 1-387
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5cd6942a0dd519101beaf81df838c6319ca0ed27",
+  "prompts": {},
+  "sessions": {
+    "s_7c65a3006f4d3c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2314e-1822-7d52-8ac4-bddb59c125f8",
+        "model": "deepseek-v4-pro"
+      },
+      "human_author": "dengyongb <dengyongb@enn.cn>"
+    }
+  }
+}
