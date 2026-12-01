@@ -376,6 +376,25 @@ pub fn classify_tool(agent: Agent, tool_name: &str) -> ToolClass {
             "Shell" => ToolClass::Bash,
             _ => ToolClass::Skip,
         },
+        Agent::Qoder => match tool_name {
+            // Qoder CN 同时暴露两套工具名：兼容名（Write/Edit/Bash…）与原生名
+            // （create_file/search_replace/run_in_terminal…）。历史版本还出现过
+            // SearchReplace / DeleteFile。全部按 Claude 分类法归一，避免编辑类
+            // 工具被静默丢弃导致零归因。
+            "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "SearchReplace"
+            | "DeleteFile"
+            | "Delete"
+            | "create_file"
+            | "search_replace"
+            | "delete_file"
+            | "apply_patch" => ToolClass::FileEdit,
+            "Bash" | "run_in_terminal" | "shell" | "shell_command" => ToolClass::Bash,
+            _ => ToolClass::Skip,
+        },
         Agent::Cline => {
             let tool_name = normalize_tool_name(tool_name);
             match tool_name {
@@ -405,6 +424,7 @@ pub enum Agent {
     Windsurf,
     Cursor,
     Cline,
+    Qoder,
 }
 
 // ---------------------------------------------------------------------------
@@ -1553,6 +1573,20 @@ mod tests {
         );
         assert_eq!(classify_tool(Agent::Cursor, "Shell"), ToolClass::Bash);
         assert_eq!(classify_tool(Agent::Cursor, "Read"), ToolClass::Skip);
+
+        // Qoder CN
+        assert_eq!(classify_tool(Agent::Qoder, "Write"), ToolClass::FileEdit);
+        assert_eq!(
+            classify_tool(Agent::Qoder, "SearchReplace"),
+            ToolClass::FileEdit
+        );
+        assert_eq!(
+            classify_tool(Agent::Qoder, "DeleteFile"),
+            ToolClass::FileEdit
+        );
+        assert_eq!(classify_tool(Agent::Qoder, "MultiEdit"), ToolClass::FileEdit);
+        assert_eq!(classify_tool(Agent::Qoder, "Bash"), ToolClass::Bash);
+        assert_eq!(classify_tool(Agent::Qoder, "Read"), ToolClass::Skip);
     }
 
     #[test]

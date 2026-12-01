@@ -209,6 +209,10 @@ pub fn get_agent(agent_type: &str) -> Option<Box<dyn Agent>> {
         "codex" => Some(Box::new(super::agents::CodexAgent::new())),
         "amp" => Some(Box::new(super::agents::AmpAgent::new())),
         "opencode" => Some(Box::new(super::agents::OpenCodeAgent::new())),
+        // Qoder 的 transcript 与 Claude Code 同构（JSONL，tool_use/tool_result），
+        // 复用 ClaudeAgent 的读取/解析能力即可；sweep 仍由 qoder preset 显式
+        // 提交的 transcript_path 驱动，因此不加入 ALL_AGENT_TYPES 做全盘扫描。
+        "qoder" => Some(Box::new(super::agents::ClaudeAgent::new())),
         "pi" => Some(Box::new(super::agents::PiAgent::new())),
         _ => None,
     }
