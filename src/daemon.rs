@@ -77,6 +77,7 @@ pub mod rewrite_metrics;
 pub mod sentry_layer;
 pub mod stream_worker;
 pub mod sweep_coordinator;
+pub mod notes_sync_worker;
 pub mod telemetry_handle;
 pub mod telemetry_worker;
 pub mod test_sync;
@@ -1337,7 +1338,15 @@ fn apply_push_side_effect(
     crate::commands::upgrade::maybe_schedule_background_update_check();
     tracing::debug!("started pushing authorship notes to remote: {}", remote);
 
-    push_authorship_notes(&repo, &remote)
+    // Notes sync must never block or fail the user's already-completed code
+    // push. On failure we enqueue for the daemon worker and return Ok.
+    match push_authorship_notes(&repo, &remote) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            crate::notes::sync_queue::enqueue_push_failure(worktree, &remote, &e.to_string());
+            Ok(())
+        }
+    }
 }
 
 fn transcript_sweep_triggers_for_events(
@@ -10713,6 +10722,9 @@ pub(crate) async fn run_daemon(config: DaemonConfig) -> Result<DaemonExitAction,
     let telemetry_handle = crate::daemon::telemetry_worker::spawn_telemetry_worker();
     crate::daemon::telemetry_worker::set_daemon_internal_telemetry(telemetry_handle.clone());
     coordinator_inner.telemetry_worker = Some(telemetry_handle.clone());
+
+    // Retry failed refs/notes/ai pushes in the background (git-notes backend).
+    crate::daemon::notes_sync_worker::spawn_notes_sync_worker();
 
     coordinator_inner.untraced_fixup_ignore = Mutex::new(
         crate::daemon::untraced_fixup_ignore::UntracedFixupIgnore::from_config(

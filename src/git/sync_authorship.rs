@@ -1,5 +1,6 @@
 use crate::git::refs::{
-    AI_AUTHORSHIP_PUSH_REFSPEC, copy_ref, fallback_merge_notes_ours, merge_notes_from_ref,
+    AI_AUTHORSHIP_PUSH_REFSPEC, abort_notes_merge, conflicting_note_commits, copy_ref,
+    fallback_merge_notes_ours, merge_notes_from_ref, merge_notes_from_ref_default_strategy,
     ref_exists, tracking_ref_for_remote,
 };
 use crate::{
@@ -349,7 +350,7 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
             );
         }
 
-        fetch_and_merge_tracking_notes(repository, remote_name);
+        fetch_and_merge_tracking_notes(repository, remote_name)?;
 
         // Push notes without force (requires fast-forward)
         let push_args = build_authorship_push_args(repository.global_args_for_exec(), remote_name);
@@ -376,7 +377,22 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
 }
 
 /// Fetch remote notes into a tracking ref and merge into local refs/notes/ai.
-fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
+///
+/// Push direction: failures must NOT be swallowed. Previously this function
+/// returned `()` — a failed fetch/merge was logged at debug level and the push
+/// then went out with a diverged local ref, got rejected as non-fast-forward,
+/// and after retries the notes stayed stranded locally with no signal. Every
+/// failure now propagates so callers (and the unsynced-notes queue) can retry.
+///
+/// The merge also must not drop remote notes: `-s ours` is safe on the fetch
+/// path (it keeps the note this machine just wrote) but destructive here — a
+/// newer remote note for the same commit would be overwritten locally and the
+/// push would publish that loss. So we run git's default merge (notes for
+/// different commits merge cleanly) and fail explicitly on true conflicts.
+fn fetch_and_merge_tracking_notes(
+    repository: &Repository,
+    remote_name: &str,
+) -> Result<(), GitAiError> {
     let tracking_ref = tracking_ref_for_remote(remote_name);
     let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
 
@@ -388,15 +404,20 @@ fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
 
     tracing::debug!("pre-push authorship fetch: {:?}", &fetch_args);
 
-    // Fetch is best-effort; if it fails (e.g., no remote notes yet), continue
-    if exec_git(&fetch_args).is_err() {
-        return;
+    if let Err(e) = exec_git(&fetch_args) {
+        // Remote has no notes ref yet: nothing to merge, local can push as-is.
+        if is_missing_remote_notes_ref_error(&e) {
+            return Ok(());
+        }
+        // Network/auth/etc.: abort this push attempt instead of pushing a
+        // diverged local ref that is guaranteed to be rejected.
+        return Err(e);
     }
 
     let local_notes_ref = "refs/notes/ai";
 
     if !ref_exists(repository, &tracking_ref) {
-        return;
+        return Ok(());
     }
 
     if !ref_exists(repository, local_notes_ref) {
@@ -406,34 +427,58 @@ fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
             local_notes_ref,
             tracking_ref
         );
-        if let Err(e) = copy_ref(repository, &tracking_ref, local_notes_ref) {
-            tracing::debug!("pre-push notes copy failed: {}", e);
-        }
-        return;
+        copy_ref(repository, &tracking_ref, local_notes_ref)?;
+        return Ok(());
     }
 
-    // Both exist - merge them
+    // Both exist - merge with git's default strategy (NOT `-s ours`).
     tracing::debug!(
         "pre-push: merging {} into {}",
         tracking_ref,
         local_notes_ref
     );
-    if let Err(e) = merge_notes_from_ref(repository, &tracking_ref) {
+    if let Err(e) = merge_notes_from_ref_default_strategy(repository, &tracking_ref) {
         tracing::debug!("pre-push notes merge failed: {}", e);
-        // Fallback: manually merge notes when git notes merge crashes
-        // (e.g., due to corrupted/mixed-fanout notes trees, or git bugs
-        // with fanout-level mismatches on older git versions like macOS)
-        if let Err(e2) = fallback_merge_notes_ours(repository, &tracking_ref) {
-            tracing::debug!("pre-push fallback merge also failed: {}", e2);
+        let _ = abort_notes_merge(repository);
+        // Distinguish a true content conflict (same commit, different note on
+        // each side) from git's fanout-merge crash seen on some platforms.
+        let conflicts = conflicting_note_commits(repository, local_notes_ref, &tracking_ref)
+            .unwrap_or_default();
+        if !conflicts.is_empty() {
+            // Refusing is what saves the remote note: pushing the local side
+            // would overwrite it. Surfaced as an error so the sync queue keeps
+            // the commit pending instead of silently dropping the remote note.
+            let sample: Vec<String> = conflicts
+                .iter()
+                .take(5)
+                .map(|s| s.chars().take(9).collect())
+                .collect();
+            return Err(GitAiError::Generic(format!(
+                "authorship notes conflict on {} commit(s) ({}): the remote already has a different note for the same commit. Refusing to overwrite it. Resolve with `git notes --ref=ai merge` or wait for content-level note merge support.",
+                conflicts.len(),
+                sample.join(", ")
+            )));
         }
+        // Non-conflict failure (fanout crash): fast-import fallback. Safe here
+        // because conflicts is empty, so local-wins can never drop a differing
+        // remote note for the same commit.
+        fallback_merge_notes_ours(repository, &tracking_ref)?;
     }
+    Ok(())
 }
 
 fn is_non_fast_forward_error(error: &GitAiError) -> bool {
     let GitAiError::GitCliError { stderr, .. } = error else {
         return false;
     };
-    stderr.contains("non-fast-forward")
+    // Git prints either "non-fast-forward" or the shorter "(fetch first)" /
+    // "rejected ... remote contains work" form depending on version/context.
+    // Treat all as retryable: a concurrent pusher may have updated remote notes
+    // between our merge and push.
+    let s = stderr.to_ascii_lowercase();
+    s.contains("non-fast-forward")
+        || s.contains("(fetch first)")
+        || (s.contains("rejected") && s.contains("remote contains work"))
 }
 
 fn extract_repository_arg_from_args(args: &[String]) -> Option<String> {
@@ -505,6 +550,10 @@ fn build_authorship_fetch_args(
     args.push("--no-write-fetch-head".to_string());
     args.push("--no-write-commit-graph".to_string());
     args.push("--no-auto-maintenance".to_string());
+    // Empty --refmap ignores remote.*.fetch. A configured
+    // +refs/notes/ai:refs/notes/ai would otherwise force the fetched notes
+    // onto the live refs/notes/ai and drop the commit just fast-imported.
+    args.push("--refmap=".to_string());
     args.push(remote_name.to_string());
     args.push(fetch_refspec.to_string());
     args
@@ -655,6 +704,10 @@ mod tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == disabled_hooks)
         );
         assert!(args.contains(&"fetch".to_string()));
+        assert!(
+            args.iter().any(|arg| arg == "--refmap="),
+            "notes fetch must ignore remote.fetch so it cannot clobber refs/notes/ai"
+        );
     }
 
     #[test]
@@ -711,5 +764,122 @@ mod tests {
             args: vec!["fetch".to_string(), "origin".to_string()],
         };
         assert!(!is_missing_remote_notes_ref_error(&err));
+    }
+
+    #[test]
+    fn non_fast_forward_error_detects_fetch_first_form() {
+        let err = GitAiError::GitCliError {
+            code: Some(1),
+            stderr: " ! [rejected] refs/notes/ai -> refs/notes/ai (fetch first)\nerror: failed to push some refs\nhint: Updates were rejected because the remote contains work that you do\nhint: not have locally.\n".to_string(),
+            args: vec!["push".to_string()],
+        };
+        assert!(is_non_fast_forward_error(&err));
+    }
+
+    // ---- push 方向合并策略：不同 commit 干净合并，同 commit 冲突拒绝覆盖 ----
+
+    /// 建一个 bare 仓库当远端，返回临时目录句柄
+    fn init_bare_remote() -> tempfile::TempDir {
+        let bare = tempfile::tempdir().expect("bare remote dir");
+        let status = std::process::Command::new("git")
+            .args(["init", "--bare", "--initial-branch=main"])
+            .arg(bare.path())
+            .output()
+            .expect("git init --bare");
+        assert!(status.status.success());
+        bare
+    }
+
+    fn git_in_bare(bare: &tempfile::TempDir, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(bare.path())
+            .args(args)
+            .output()
+            .expect("git in bare");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf8")
+    }
+
+    /// 机器 A：提交 c1 并写 note，推代码 + notes 到远端
+    fn machine_a_pushes(bare: &tempfile::TempDir) -> (crate::git::test_utils::TmpRepo, String) {
+        use crate::git::refs::git_backend_for_tests;
+        let a = crate::git::test_utils::TmpRepo::new().expect("TmpRepo a");
+        a.git_command(&["remote", "add", "origin", bare.path().to_str().unwrap()])
+            .unwrap();
+        a.write_file("a.txt", "from a", false).unwrap();
+        let c1 = a.commit_all("commit from a").unwrap();
+        git_backend_for_tests::notes_add(a.gitai_repo(), &c1, "note-from-a").unwrap();
+        a.git_command(&["push", "origin", "HEAD:main"]).unwrap();
+        push_authorship_notes(a.gitai_repo(), "origin").unwrap();
+        (a, c1)
+    }
+
+    /// 机器 B：同步到 main 最新，拿到 A 的历史
+    fn machine_b(bare: &tempfile::TempDir) -> crate::git::test_utils::TmpRepo {
+        let b = crate::git::test_utils::TmpRepo::new().expect("TmpRepo b");
+        b.git_command(&["remote", "add", "origin", bare.path().to_str().unwrap()])
+            .unwrap();
+        b.git_command(&["fetch", "origin"]).unwrap();
+        b.git_command(&["reset", "--hard", "origin/main"]).unwrap();
+        b
+    }
+
+    #[test]
+    #[serial_test::serial(notes_db_env)]
+    fn push_merges_notes_from_different_commits() {
+        clear_http_backend_env();
+        let bare = init_bare_remote();
+        let (_a, c1) = machine_a_pushes(&bare);
+
+        // 机器 B：在 A 的基础上提交 c2 并写 note，推送 notes
+        use crate::git::refs::git_backend_for_tests;
+        let b = machine_b(&bare);
+        b.write_file("b.txt", "from b", false).unwrap();
+        let c2 = b.commit_all("commit from b").unwrap();
+        git_backend_for_tests::notes_add(b.gitai_repo(), &c2, "note-from-b").unwrap();
+        b.git_command(&["push", "origin", "HEAD:main"]).unwrap();
+        push_authorship_notes(b.gitai_repo(), "origin").unwrap();
+
+        // 远端 notes 上两个 commit 的 note 都必须存在（合并而非覆盖）
+        let list = git_in_bare(&bare, &["notes", "--ref=ai", "list"]);
+        assert!(
+            list.contains(&c1),
+            "remote notes must keep A's note for c1: {list}"
+        );
+        assert!(
+            list.contains(&c2),
+            "remote notes must contain B's note for c2: {list}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(notes_db_env)]
+    fn push_refuses_to_overwrite_conflicting_remote_note() {
+        clear_http_backend_env();
+        let bare = init_bare_remote();
+        let (_a, c1) = machine_a_pushes(&bare);
+
+        // 机器 B：只同步代码（不拉 notes），对同一个 c1 写了内容不同的 note
+        use crate::git::refs::git_backend_for_tests;
+        let b = machine_b(&bare);
+        git_backend_for_tests::notes_add(b.gitai_repo(), &c1, "note-from-b").unwrap();
+
+        // 推送必须失败且明确报冲突——不能用本地 note 覆盖远端 A 的 note
+        let err = push_authorship_notes(b.gitai_repo(), "origin")
+            .expect_err("conflicting notes must not be pushed");
+        assert!(
+            err.to_string().contains("conflict"),
+            "error must name the conflict: {err}"
+        );
+
+        // 远端 c1 的 note 仍是 A 的版本，没有被覆盖
+        let note = git_in_bare(&bare, &["notes", "--ref=ai", "show", &c1]);
+        assert_eq!(note.trim(), "note-from-a");
     }
 }

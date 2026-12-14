@@ -859,6 +859,67 @@ pub fn merge_notes_from_ref(repo: &Repository, source_ref: &str) -> Result<(), G
     Ok(())
 }
 
+/// Merge notes from a source ref into refs/notes/ai with git's default
+/// strategy: notes for *different* commits merge cleanly; a commit annotated
+/// on both sides with different content FAILS instead of picking a winner.
+///
+/// Used on the push path, where `-s ours` is destructive: the local side
+/// would overwrite a newer remote note for the same commit and the
+/// subsequent push would publish that loss to everyone.
+pub fn merge_notes_from_ref_default_strategy(
+    repo: &Repository,
+    source_ref: &str,
+) -> Result<(), GitAiError> {
+    let mut args = repo.global_args_for_exec();
+    args.push("notes".to_string());
+    args.push(format!("--ref={}", AI_AUTHORSHIP_REFNAME));
+    args.push("merge".to_string());
+    args.push("--quiet".to_string());
+    args.push(source_ref.to_string());
+
+    tracing::debug!(
+        "Merging notes from {} into refs/notes/ai (default strategy)",
+        source_ref
+    );
+    exec_git(&args)?;
+    Ok(())
+}
+
+/// Abort an in-progress notes merge. Best-effort cleanup after a failed merge
+/// so the next fetch/merge cycle starts from a clean state.
+pub fn abort_notes_merge(repo: &Repository) -> Result<(), GitAiError> {
+    let mut args = repo.global_args_for_exec();
+    args.push("notes".to_string());
+    args.push(format!("--ref={}", AI_AUTHORSHIP_REFNAME));
+    args.push("merge".to_string());
+    args.push("--abort".to_string());
+    exec_git(&args)?;
+    Ok(())
+}
+
+/// Commits annotated on BOTH refs but with DIFFERENT note blobs — i.e. true
+/// content conflicts. An `ours`-style merge would silently resolve these by
+/// dropping the source side; callers (e.g. the push path) must surface them
+/// explicitly instead. Different-commit notes are NOT conflicts and are not
+/// included.
+pub(crate) fn conflicting_note_commits(
+    repo: &Repository,
+    local_ref: &str,
+    source_ref: &str,
+) -> Result<Vec<String>, GitAiError> {
+    let local: std::collections::HashMap<String, String> = list_all_notes(repo, local_ref)?
+        .into_iter()
+        .map(|(blob, object)| (object, blob))
+        .collect();
+    let mut conflicts = Vec::new();
+    for (blob, object) in list_all_notes(repo, source_ref)? {
+        if local.get(&object).is_some_and(|local_blob| *local_blob != blob) {
+            conflicts.push(object);
+        }
+    }
+    Ok(conflicts)
+}
+
 /// Fallback merge when `git notes merge -s ours` fails (e.g., due to git assertion
 /// failures on corrupted/mixed-fanout notes trees). Implements the "ours" strategy
 /// using a single `git fast-import` invocation that:
@@ -930,7 +991,10 @@ pub fn fallback_merge_notes_ours(repo: &Repository, source_ref: &str) -> Result<
 }
 
 /// List all notes on a given ref. Returns Vec<(note_blob_sha, annotated_object_sha)>.
-fn list_all_notes(repo: &Repository, notes_ref: &str) -> Result<Vec<(String, String)>, GitAiError> {
+pub(crate) fn list_all_notes(
+    repo: &Repository,
+    notes_ref: &str,
+) -> Result<Vec<(String, String)>, GitAiError> {
     // `git notes list` uses --ref to specify which notes ref.
     // The --ref option prepends "refs/notes/" automatically, so for full refs
     // like "refs/notes/ai-remote/origin" we need to strip the prefix.

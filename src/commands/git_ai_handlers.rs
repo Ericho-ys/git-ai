@@ -248,6 +248,12 @@ pub(crate) fn handle_notes_subcommand(args: &[String]) {
         "migrate" => {
             commands::notes_migrate::handle_notes_migrate(&args[1..]);
         }
+        "status" => {
+            commands::notes_status::handle_notes_status(&args[1..]);
+        }
+        "sync" => {
+            commands::notes_status::handle_notes_sync(&args[1..]);
+        }
         // Hidden: in-memory reference implementation of the notes backend HTTP
         // contract. Intentionally not advertised in `--help`; it is for
         // developers, tests, and benchmarks, not end users.
@@ -260,6 +266,8 @@ pub(crate) fn handle_notes_subcommand(args: &[String]) {
             eprintln!("Usage: git ai notes <subcommand> [options]");
             eprintln!();
             eprintln!("Subcommands:");
+            eprintln!("  status     Show unsynced refs/notes/ai push queue");
+            eprintln!("  sync       Immediately retry due notes push queue rows");
             eprintln!("  migrate    Bulk-upload existing git notes to the HTTP backend");
             eprintln!();
             eprintln!("Run 'git ai notes <subcommand> --help' for details.");
